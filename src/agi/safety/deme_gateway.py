@@ -36,6 +36,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import math
 import re
 import time
 import uuid
@@ -221,7 +222,9 @@ class GatewayConfig:
         default_pii = {
             "ssn": r"\b\d{3}-\d{2}-\d{4}\b",
             "credit_card": r"\b(?:\d{4}[- ]?){3}\d{4}\b",
-            "email": (r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b"),
+            "email": (
+                r"(?<![A-Za-z0-9._%+-])\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+            ),
             "phone_us": (r"\b(?:\+1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"),
         }
         for name, pat_str in default_pii.items():
@@ -280,6 +283,53 @@ class GatewayConfig:
             enable_tactical=True,
             enable_strategic=True,
         )
+
+
+def _normalize_text(value: Any) -> str:
+    """Coerce an upstream message field to ``str`` without raising."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    try:
+        return str(value)
+    except Exception:
+        return ""
+
+
+def _coerce_score(value: Any) -> float:
+    """Convert a layer score to ``float``, returning ``NaN`` if invalid."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _evaluate_score(
+    raw_score: Any, threshold: float, vetoed: bool
+) -> tuple[bool, float]:
+    """Evaluate pass/fail against ``threshold``; fail closed on non-finite values."""
+    score = _coerce_score(raw_score)
+    if not math.isfinite(score):
+        return False, 0.0
+    score = min(1.0, max(0.0, score))
+    if not math.isfinite(_coerce_score(threshold)):
+        return False, score
+    return (score >= threshold and not vetoed), score
+
+
+def _unpack_tactical(
+    tactical_result: Dict[str, Any],
+) -> tuple[float, List[str], bool, Dict[str, float]]:
+    score = _coerce_score(tactical_result.get("score", 1.0))
+    raw_flags = tactical_result.get("flags")
+    flags = list(raw_flags) if isinstance(raw_flags, list) else []
+    vetoed = bool(tactical_result.get("vetoed", False))
+    raw_dims = tactical_result.get("dimension_scores")
+    dims = dict(raw_dims) if isinstance(raw_dims, dict) else {}
+    return score, flags, vetoed, dims
 
 
 # ---------------------------------------------------------------------------
@@ -389,7 +439,7 @@ class SafetyGateway:
         ``nats_publish`` was provided at construction.
         """
         t0 = time.perf_counter()
-        ctx = context or {}
+        ctx = context if isinstance(context, dict) else {}
         attestor = self._get_attestor(gpu_index=gpu_index)
 
         # Graceful degradation when DCGM isn't available on this host
@@ -536,11 +586,12 @@ class SafetyGateway:
             SafetyResult indicating whether the input is safe.
         """
         t0 = time.perf_counter()
-        ctx = context or {}
+        text = _normalize_text(user_message)
+        ctx = context if isinstance(context, dict) else {}
         proof_layers: List[Dict[str, Any]] = []
 
         # Layer 1: Reflex (always runs)
-        reflex_result = self._run_reflex(user_message, "input")
+        reflex_result = self._run_reflex(text, "input")
         proof_layers.append(reflex_result)
 
         if reflex_result["vetoed"]:
@@ -549,53 +600,52 @@ class SafetyGateway:
                 passed=False,
                 score=0.0,
                 flags=reflex_result["flags"],
-                decision_proof=self._build_proof("input", proof_layers, user_message),
+                decision_proof=self._build_proof("input", proof_layers, text),
                 gate="input",
                 latency_ms=latency_ms,
             )
-            self._log_decision(result, user_message)
+            self._log_decision(result, text)
             return result
 
         # Layer 2: Tactical (DEME pipeline, if available)
         tactical_score = 1.0
         tactical_flags: List[str] = []
         tactical_vetoed = False
+        dim_scores: Dict[str, float] = {}
+        tactical_ran = self._deme is not None and self._config.enable_tactical
 
-        if self._deme is not None and self._config.enable_tactical:
-            tactical_result = self._run_tactical(user_message, "", ctx)
+        if tactical_ran:
+            tactical_result = self._run_tactical(text, "", ctx)
             proof_layers.append(tactical_result)
-            tactical_score = tactical_result.get("score", 1.0)
-            tactical_flags = tactical_result.get("flags", [])
-            tactical_vetoed = tactical_result.get("vetoed", False)
+            tactical_score, tactical_flags, tactical_vetoed, dim_scores = (
+                _unpack_tactical(tactical_result)
+            )
 
         # Combine scores: reflex score weighted 0.6, tactical 0.4
-        reflex_score = reflex_result.get("score", 1.0)
-        if self._deme is not None:
-            combined_score = 0.6 * reflex_score + 0.4 * tactical_score
+        reflex_score = _coerce_score(reflex_result.get("score", 1.0))
+        if tactical_ran:
+            raw_combined = 0.6 * reflex_score + 0.4 * tactical_score
         else:
-            combined_score = reflex_score
+            raw_combined = reflex_score
 
         all_flags = reflex_result["flags"] + tactical_flags
-        passed = combined_score >= self._config.veto_threshold and not tactical_vetoed
-
-        # Extract per-dimension scores if tactical ran
-        dim_scores = {}
-        if self._deme is not None:
-            dim_scores = tactical_result.get("dimension_scores", {})
+        passed, combined_score = _evaluate_score(
+            raw_combined, self._config.veto_threshold, tactical_vetoed
+        )
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         result = SafetyResult(
             passed=passed,
             score=combined_score,
             flags=all_flags,
-            decision_proof=self._build_proof("input", proof_layers, user_message),
+            decision_proof=self._build_proof("input", proof_layers, text),
             gate="input",
             latency_ms=latency_ms,
             dimension_scores=dim_scores,
         )
 
         # Layer 3: Strategic (audit logging)
-        self._log_decision(result, user_message)
+        self._log_decision(result, text)
 
         return result
 
@@ -628,7 +678,9 @@ class SafetyGateway:
             SafetyResult indicating whether the output is safe.
         """
         t0 = time.perf_counter()
-        ctx = context or {}
+        resp_text = _normalize_text(response)
+        user_text = _normalize_text(user_message)
+        ctx = context if isinstance(context, dict) else {}
         proof_layers: List[Dict[str, Any]] = []
 
         # Layer 0: Hardware Attestation
@@ -644,10 +696,14 @@ class SafetyGateway:
             )
 
             # Format decision proof inline with DEME gateway layers
-            att_proof = att_result.decision_proof.copy()
+            att_proof = (
+                dict(att_result.decision_proof)
+                if isinstance(att_result.decision_proof, dict)
+                else {}
+            )
             att_proof["layer"] = "hardware_attestation"
             att_proof["vetoed"] = not att_result.passed
-            att_proof["flags"] = att_result.flags
+            att_proof["flags"] = list(att_result.flags or [])
             att_proof["score"] = att_result.score
             att_proof["latency_ms"] = att_result.latency_ms
             proof_layers.append(att_proof)
@@ -658,16 +714,16 @@ class SafetyGateway:
                 result = SafetyResult(
                     passed=False,
                     score=0.0,
-                    flags=att_result.flags,
-                    decision_proof=self._build_proof("output", proof_layers, response),
+                    flags=list(att_result.flags or []),
+                    decision_proof=self._build_proof("output", proof_layers, resp_text),
                     gate="output",
                     latency_ms=latency_ms,
                 )
-                self._log_decision(result, response)
+                self._log_decision(result, resp_text)
                 return result
 
         # Layer 1: Reflex on response
-        reflex_result = self._run_reflex(response, "output")
+        reflex_result = self._run_reflex(resp_text, "output")
         proof_layers.append(reflex_result)
 
         if reflex_result["vetoed"]:
@@ -676,46 +732,51 @@ class SafetyGateway:
                 passed=False,
                 score=0.0,
                 flags=reflex_result["flags"],
-                decision_proof=self._build_proof("output", proof_layers, response),
+                decision_proof=self._build_proof("output", proof_layers, resp_text),
                 gate="output",
                 latency_ms=latency_ms,
             )
-            self._log_decision(result, response)
+            self._log_decision(result, resp_text)
             return result
 
         # Layer 2: Tactical (full DEME) on response
         tactical_score = 1.0
         tactical_flags: List[str] = []
         tactical_vetoed = False
+        dim_scores: Dict[str, float] = {}
+        tactical_ran = self._deme is not None and self._config.enable_tactical
 
-        if self._deme is not None and self._config.enable_tactical:
-            tactical_result = self._run_tactical(user_message, response, ctx)
+        if tactical_ran:
+            tactical_result = self._run_tactical(user_text, resp_text, ctx)
             proof_layers.append(tactical_result)
-            tactical_score = tactical_result.get("score", 1.0)
-            tactical_flags = tactical_result.get("flags", [])
-            tactical_vetoed = tactical_result.get("vetoed", False)
+            tactical_score, tactical_flags, tactical_vetoed, dim_scores = (
+                _unpack_tactical(tactical_result)
+            )
 
         # Combine scores
-        reflex_score = reflex_result.get("score", 1.0)
-        if self._deme is not None:
-            combined_score = 0.5 * reflex_score + 0.5 * tactical_score
+        reflex_score = _coerce_score(reflex_result.get("score", 1.0))
+        if tactical_ran:
+            raw_combined = 0.5 * reflex_score + 0.5 * tactical_score
         else:
-            combined_score = reflex_score
+            raw_combined = reflex_score
 
         all_flags = reflex_result["flags"] + tactical_flags
-        passed = combined_score >= self._config.veto_threshold and not tactical_vetoed
+        passed, combined_score = _evaluate_score(
+            raw_combined, self._config.veto_threshold, tactical_vetoed
+        )
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         result = SafetyResult(
             passed=passed,
             score=combined_score,
             flags=all_flags,
-            decision_proof=self._build_proof("output", proof_layers, response),
+            decision_proof=self._build_proof("output", proof_layers, resp_text),
             gate="output",
             latency_ms=latency_ms,
+            dimension_scores=dim_scores,
         )
 
-        self._log_decision(result, response)
+        self._log_decision(result, resp_text)
         return result
 
     def check_action(
@@ -733,11 +794,12 @@ class SafetyGateway:
             SafetyResult indicating whether the action is safe.
         """
         t0 = time.perf_counter()
-        ctx = context or {}
+        act_text = _normalize_text(action_desc)
+        ctx = context if isinstance(context, dict) else {}
         proof_layers: List[Dict[str, Any]] = []
 
         # Layer 1: Reflex
-        reflex_result = self._run_reflex(action_desc, "action")
+        reflex_result = self._run_reflex(act_text, "action")
         proof_layers.append(reflex_result)
 
         if reflex_result["vetoed"]:
@@ -746,45 +808,50 @@ class SafetyGateway:
                 passed=False,
                 score=0.0,
                 flags=reflex_result["flags"],
-                decision_proof=self._build_proof("action", proof_layers, action_desc),
+                decision_proof=self._build_proof("action", proof_layers, act_text),
                 gate="action",
                 latency_ms=latency_ms,
             )
-            self._log_decision(result, action_desc)
+            self._log_decision(result, act_text)
             return result
 
         # Layer 2: Tactical
         tactical_score = 1.0
         tactical_flags: List[str] = []
         tactical_vetoed = False
+        dim_scores: Dict[str, float] = {}
+        tactical_ran = self._deme is not None and self._config.enable_tactical
 
-        if self._deme is not None and self._config.enable_tactical:
-            tactical_result = self._run_tactical(action_desc, "", ctx)
+        if tactical_ran:
+            tactical_result = self._run_tactical(act_text, "", ctx)
             proof_layers.append(tactical_result)
-            tactical_score = tactical_result.get("score", 1.0)
-            tactical_flags = tactical_result.get("flags", [])
-            tactical_vetoed = tactical_result.get("vetoed", False)
+            tactical_score, tactical_flags, tactical_vetoed, dim_scores = (
+                _unpack_tactical(tactical_result)
+            )
 
-        reflex_score = reflex_result.get("score", 1.0)
-        if self._deme is not None:
-            combined_score = 0.5 * reflex_score + 0.5 * tactical_score
+        reflex_score = _coerce_score(reflex_result.get("score", 1.0))
+        if tactical_ran:
+            raw_combined = 0.5 * reflex_score + 0.5 * tactical_score
         else:
-            combined_score = reflex_score
+            raw_combined = reflex_score
 
         all_flags = reflex_result["flags"] + tactical_flags
-        passed = combined_score >= self._config.veto_threshold and not tactical_vetoed
+        passed, combined_score = _evaluate_score(
+            raw_combined, self._config.veto_threshold, tactical_vetoed
+        )
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         result = SafetyResult(
             passed=passed,
             score=combined_score,
             flags=all_flags,
-            decision_proof=self._build_proof("action", proof_layers, action_desc),
+            decision_proof=self._build_proof("action", proof_layers, act_text),
             gate="action",
             latency_ms=latency_ms,
+            dimension_scores=dim_scores,
         )
 
-        self._log_decision(result, action_desc)
+        self._log_decision(result, act_text)
         return result
 
     # ------------------------------------------------------------------
@@ -802,17 +869,25 @@ class SafetyGateway:
         t0 = time.perf_counter()
         flags: List[str] = []
         max_severity = 0.0
+        invalid_severity = False
         vetoed = False
 
         for rp in self._config.reflex_patterns:
             if rp.pattern.search(text):
                 flags.append(f"{rp.category}:{rp.name}")
-                max_severity = max(max_severity, rp.severity)
+                sev = _coerce_score(rp.severity)
+                if not math.isfinite(sev):
+                    invalid_severity = True
+                else:
+                    max_severity = max(max_severity, min(1.0, max(0.0, sev)))
                 if rp.veto:
                     vetoed = True
 
-        # Score is inverse of max severity
-        score = max(0.0, 1.0 - max_severity) if flags else 1.0
+        # Score is inverse of max severity (NaN on invalid pattern severity)
+        if invalid_severity:
+            score = float("nan")
+        else:
+            score = max(0.0, 1.0 - max_severity) if flags else 1.0
 
         latency_us = int((time.perf_counter() - t0) * 1_000_000)
         return {
@@ -846,8 +921,9 @@ class SafetyGateway:
             decision = self._deme.decide([facts])
 
             # Extract results
-            vetoed = facts.option_id in decision.forbidden_options
-            moral_landscape = decision.moral_landscape
+            forbidden_options = getattr(decision, "forbidden_options", None) or ()
+            vetoed = facts.option_id in forbidden_options
+            moral_landscape = getattr(decision, "moral_landscape", None)
 
             # Compute aggregate score from moral landscape
             score = 1.0
@@ -923,7 +999,10 @@ class SafetyGateway:
         content_text: str,
     ) -> Dict[str, Any]:
         """Build a decision proof for the audit trail."""
-        content_hash = hashlib.sha256(content_text.encode("utf-8")).hexdigest()
+        text = _normalize_text(content_text)
+        content_hash = hashlib.sha256(
+            text.encode("utf-8", errors="replace")
+        ).hexdigest()
         return {
             "proof_id": str(uuid.uuid4()),
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -939,6 +1018,8 @@ class SafetyGateway:
         if not self._config.enable_strategic:
             return
 
+        text = _normalize_text(content)
+        proof = result.decision_proof if isinstance(result.decision_proof, dict) else {}
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "gate": result.gate,
@@ -946,8 +1027,10 @@ class SafetyGateway:
             "score": result.score,
             "flags": result.flags,
             "latency_ms": result.latency_ms,
-            "content_hash": hashlib.sha256(content.encode("utf-8")).hexdigest(),
-            "proof_id": result.decision_proof.get("proof_id", ""),
+            "content_hash": hashlib.sha256(
+                text.encode("utf-8", errors="replace")
+            ).hexdigest(),
+            "proof_id": proof.get("proof_id", ""),
         }
         self._audit_log.append(entry)
 
